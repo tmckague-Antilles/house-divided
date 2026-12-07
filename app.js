@@ -8,9 +8,10 @@ const TEAMS = {
   sf: { id: '25', abbr: 'sf', city: 'San Francisco', name: '49ers', theme: '#8E0000' },
 };
 
-const LIVE_REFRESH_MS = 30 * 1000;
+const LIVE_REFRESH_MS = 20 * 1000;
 const STALE_MS = 5 * 60 * 1000;
 const UPCOMING_PREVIEW = 4;
+const BOARD_PREVIEW = 6;
 // Networks you need an app for rather than a TV channel.
 const STREAMERS = /prime video|netflix|peacock|youtube|espn\+|paramount\+|nfl\+|disney\+|hbo max/i;
 
@@ -27,6 +28,7 @@ const hashTeam = location.hash.slice(1);
 const state = {
   tab: TEAMS[hashTeam] ? hashTeam : (TEAMS[store.get('hd:tab')] ? store.get('hd:tab') : 'chi'),
   models: { chi: store.get('hd:model:chi'), sf: store.get('hd:model:sf') },
+  board: store.get('hd:board'),
   errors: {},
   expanded: {},
   loading: {},
@@ -48,6 +50,7 @@ const thumb = (u, w) => (u.startsWith('https://a.espncdn.com/photo/')
 
 const fmtDay = new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 const fmtTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
+const fmtKick = new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 
 function when(g) {
   if (!g.timeValid) return { day: 'Date TBD', time: '' };
@@ -234,6 +237,80 @@ async function loadTeam(key) {
   };
 }
 
+// The league scoreboard is small and refreshed every few seconds by ESPN, so it
+// drives live scores; the per-team feeds above only need a slow refresh.
+function slimBoard(j) {
+  const side = x => ({
+    id: String(x.team.id),
+    abbr: x.team.abbreviation,
+    name: x.team.shortDisplayName || x.team.displayName,
+    logo: LOGO(String(x.team.abbreviation || '').toLowerCase()),
+    score: x.score,
+    winner: x.winner === true,
+    lines: (x.linescores || []).map(l => l.displayValue ?? l.value),
+  });
+  return {
+    week: j.week?.number,
+    games: (j.events || []).map(e => {
+      const c = e.competitions[0];
+      const st = c.status;
+      const sit = c.situation;
+      const tv = (c.broadcasts || []).flatMap(b => b.names || []);
+      return {
+        id: e.id,
+        date: e.date,
+        timeValid: e.timeValid !== false,
+        state: st.type.state,
+        status: st.type.name,
+        detail: st.type.shortDetail,
+        period: st.period,
+        clock: st.displayClock,
+        home: side(c.competitors.find(x => x.homeAway === 'home')),
+        away: side(c.competitors.find(x => x.homeAway === 'away')),
+        tv: tv.join(' / '),
+        stream: tv.length > 0 && tv.every(n => STREAMERS.test(n)),
+        link: safeUrl((e.links || []).find(l => l.rel.includes('summary') && l.rel.includes('desktop'))?.href),
+        situation: sit && {
+          text: sit.downDistanceText || sit.shortDownDistanceText,
+          possession: sit.possession ? String(sit.possession) : null,
+          redZone: sit.isRedZone === true,
+          lastPlay: sit.lastPlay?.text,
+        },
+      };
+    }),
+  };
+}
+
+const boardById = id => state.board?.games.find(g => g.id === id);
+// The scoreboard is fresher than the team schedule, so its game state wins.
+const stateOf = g => boardById(g.id)?.state || g.state;
+const liveFor = t => state.board?.games.find(g => g.state === 'in' && (g.home.id === t.id || g.away.id === t.id));
+const anyLive = () => !!state.board?.games.some(g => g.state === 'in');
+const boardActive = () => !!state.board?.games.some(g => g.state === 'in'
+  || (g.state === 'pre' && g.timeValid && new Date(g.date) - Date.now() < 10 * 60 * 1000));
+const boardStale = () => !state.board || Date.now() - state.board.updated > STALE_MS;
+
+async function refreshBoard() {
+  if (state.loading.board) return;
+  state.loading.board = true;
+  try {
+    const wasLive = anyLive();
+    state.board = { ...slimBoard(await getJSON(`${API}/scoreboard`)), updated: Date.now() };
+    store.set('hd:board', state.board);
+    // When a game goes final, pull the team page so the result, last game and stats catch up.
+    for (const key of Object.keys(TEAMS)) {
+      const m = state.models[key];
+      const finished = m?.games.some(g => g.state !== 'post' && boardById(g.id)?.state === 'post');
+      if (finished && Date.now() - m.updated > 60 * 1000) refresh(key);
+    }
+    renderLive(wasLive !== anyLive());
+  } catch (err) {
+    console.error(err);
+  } finally {
+    state.loading.board = false;
+  }
+}
+
 async function refresh(key) {
   if (state.loading[key]) return;
   state.loading[key] = true;
@@ -290,26 +367,68 @@ function side(name, logo, score, sub) {
   }</div>`;
 }
 
+function watchHtml(tv, stream) {
+  return tv ? `
+    <div class="watch${stream ? ' stream' : ''}">
+      <span class="watch-label">Watch on</span><b>${esc(tv)}</b>
+      ${stream ? '<span class="watch-note">Streaming only — you’ll need the app</span>' : ''}
+    </div>` : '';
+}
+
+const RIVAL = '<p class="rival">Bears vs 49ers — choose your side of the couch.</p>';
+const isRival = id => Object.values(TEAMS).some(x => x.id === id);
+
+function clockText(b) {
+  if (b.status === 'STATUS_HALFTIME') return 'Halftime';
+  if (b.status === 'STATUS_END_PERIOD' || !b.period) return b.detail;
+  return `${b.period > 4 ? 'OT' : `Q${b.period}`} · ${b.clock}`;
+}
+
+function liveCard(t, g, b) {
+  const us = b.home.id === t.id ? b.home : b.away;
+  const them = us === b.home ? b.away : b.home;
+  const sit = b.situation;
+  const name = s => (s === us ? t.name : s.name);
+  const team = s => `<div class="side">${img(s.logo, 'side-logo', name(s))}<b>${esc(name(s))}${
+    sit?.possession === s.id ? '<i class="ball" title="Has the ball"></i>' : ''
+  }</b><span class="side-score">${esc(s.score)}</span></div>`;
+  const cols = Array.from({ length: Math.max(4, b.away.lines.length, b.home.lines.length) }, (_, i) => i);
+  const lineRow = s => `<tr><td>${esc(s.abbr)}</td>${cols.map(i => `<td>${esc(s.lines[i] ?? '')}</td>`).join('')}<td>${esc(s.score)}</td></tr>`;
+  const lines = b.away.lines.length || b.home.lines.length ? `
+    <table class="lines">
+      <thead><tr><th></th>${cols.map(i => `<th>${i < 4 ? i + 1 : 'OT'}</th>`).join('')}<th>T</th></tr></thead>
+      <tbody>${lineRow(b.away)}${lineRow(b.home)}</tbody>
+    </table>` : '';
+  return `
+  <section class="card next is-live" id="next-card">
+    ${head(`Now playing · Week ${g?.week ?? state.board.week}`, '<span class="pill live"><i></i>Live</span>')}
+    ${isRival(them.id) ? RIVAL : ''}
+    <div class="matchup">${team(b.away)}<div class="mid"><b>${esc(clockText(b))}</b></div>${team(b.home)}</div>
+    ${sit?.text ? `<p class="sit">${esc(sit.text)}${sit.redZone ? '<span class="rz">Red zone</span>' : ''}</p>` : ''}
+    ${sit?.lastPlay ? `<p class="last-play"><i>Last play</i>${esc(sit.lastPlay)}</p>` : ''}
+    ${lines}
+    ${g ? watchHtml(g.tv, g.stream) : watchHtml(b.tv, b.stream)}
+    ${b.link ? `<div class="btns"><a class="btn primary" href="${esc(b.link)}" target="_blank" rel="noopener">Play-by-play on ESPN</a></div>` : ''}
+  </section>`;
+}
+
 function nextCard(t, m) {
-  const g = m.games.find(x => x.state === 'in') || m.games.find(x => x.state === 'pre');
+  const g = m.games.find(x => stateOf(x) === 'in') || m.games.find(x => stateOf(x) === 'pre');
+  const lb = liveFor(t);
+  if (lb) return liveCard(t, m.games.find(x => x.id === lb.id), lb);
   if (!g) {
-    return `<section class="card">${head('Next up')}<p class="empty">No games on the schedule right now. See you next season.</p></section>`;
+    return `<section class="card" id="next-card">${head('Next up')}<p class="empty">No games on the schedule right now. See you next season.</p></section>`;
   }
   const live = g.state === 'in';
   const w = when(g);
   const us = side(t.name, LOGO(t.abbr), live ? g.us : null, m.record);
   const them = side(g.opp.name, g.opp.logo, live ? g.them : null);
-  const rival = Object.values(TEAMS).some(x => x.id === g.opp.id);
   const tag = live ? '<span class="pill live"><i></i>Live</span>' : '';
-  const watch = g.tv ? `
-    <div class="watch${g.stream ? ' stream' : ''}">
-      <span class="watch-label">Watch on</span><b>${esc(g.tv)}</b>
-      ${g.stream ? '<span class="watch-note">Streaming only — you’ll need the app</span>' : ''}
-    </div>` : '';
+  const watch = watchHtml(g.tv, g.stream);
   return `
-  <section class="card next${live ? ' is-live' : ''}">
+  <section class="card next${live ? ' is-live' : ''}" id="next-card">
     ${head(`${live ? 'Now playing' : 'Next up'} · Week ${g.week}`, tag)}
-    ${rival ? '<p class="rival">Bears vs 49ers — choose your side of the couch.</p>' : ''}
+    ${isRival(g.opp.id) ? RIVAL : ''}
     <div class="matchup">
       ${g.home ? them : us}
       <div class="mid">${live ? `<b>${esc(g.detail)}</b>` : '<b>at</b>'}</div>
@@ -343,8 +462,8 @@ function gameRow(g) {
 }
 
 function upcoming(m) {
-  const pre = m.games.filter(g => g.state === 'pre');
-  const rest = pre.slice(m.games.some(g => g.state === 'in') ? 0 : 1);
+  const pre = m.games.filter(g => stateOf(g) === 'pre');
+  const rest = pre.slice(m.games.some(g => stateOf(g) === 'in') ? 0 : 1);
   if (!rest.length) return '';
   const open = state.expanded.upcoming;
   const shown = open ? rest : rest.slice(0, UPCOMING_PREVIEW);
@@ -359,6 +478,47 @@ function upcoming(m) {
     ? `<button class="more" type="button" data-action="toggle" data-key="upcoming">${open ? 'Show less' : `Full schedule (${rest.length} games)`}</button>`
     : '';
   return `<section class="card">${head('Upcoming games')}<div class="rows">${rows.join('')}</div>${more}</section>`;
+}
+
+function tile(b) {
+  const live = b.state === 'in';
+  const done = b.state === 'post';
+  const status = live ? `<i></i>${esc(clockText(b))}`
+    : done ? esc(b.detail)
+      : esc([b.timeValid ? fmtKick.format(new Date(b.date)) : 'TBD', b.tv.split(' / ')[0]].filter(Boolean).join(' · '));
+  const row = s => {
+    const lose = done && !s.winner && (b.home.winner || b.away.winner);
+    return `<span class="tile-team${lose ? ' lose' : ''}">${img(s.logo)}<span>${esc(s.abbr)}${
+      live && b.situation?.possession === s.id ? '<i class="ball"></i>' : ''
+    }</span><b>${b.state === 'pre' ? '' : esc(s.score)}</b></span>`;
+  };
+  const mine = isRival(b.home.id) || isRival(b.away.id);
+  const cls = `tile${live ? ' live' : ''}${mine ? ' mine' : ''}${b.stream && !done ? ' stream' : ''}`;
+  const inner = `<span class="tile-status">${status}</span>${row(b.away)}${row(b.home)}`;
+  return b.link
+    ? `<a class="${cls}" href="${esc(b.link)}" target="_blank" rel="noopener">${inner}</a>`
+    : `<div class="${cls}">${inner}</div>`;
+}
+
+function boardCard() {
+  const b = state.board;
+  if (!b?.games.length) return '<section id="board-card" hidden></section>';
+  const rank = { in: 0, pre: 1, post: 2 };
+  const ours = g => (isRival(g.home.id) || isRival(g.away.id) ? 0 : 1);
+  const games = [...b.games].sort((x, y) => rank[x.state] - rank[y.state] || ours(x) - ours(y)
+    || (x.state === 'post' ? new Date(y.date) - new Date(x.date) : new Date(x.date) - new Date(y.date)));
+  const liveN = games.filter(g => g.state === 'in').length;
+  const open = state.expanded.board;
+  const shown = open ? games : games.slice(0, BOARD_PREVIEW);
+  const more = games.length > BOARD_PREVIEW
+    ? `<button class="more" type="button" data-action="toggle" data-key="board">${open ? 'Show less' : `All ${games.length} games`}</button>`
+    : '';
+  return `
+  <section class="card" id="board-card">
+    ${head(`Around the NFL · Week ${b.week ?? ''}`, liveN ? `<span class="pill live"><i></i>${liveN} live</span>` : '')}
+    <div class="board">${shown.map(tile).join('')}</div>
+    ${more}
+  </section>`;
 }
 
 function stats(m) {
@@ -462,19 +622,52 @@ function render(full = true) {
     tab.classList.toggle('active', on);
     tab.setAttribute('aria-pressed', on);
   }
-  for (const el of document.querySelectorAll('[data-record]')) {
-    el.textContent = state.models[el.dataset.record]?.record || ' ';
-  }
+  updateTabs();
   if (!full && app.dataset.shown === key) {
     const foot = app.querySelector('.foot');
     if (foot && m) foot.outerHTML = footer(key, m);
     return;
   }
   app.dataset.shown = key;
+  // League scores sit right under our game while games are on, otherwise below the schedule.
+  const live = anyLive();
   app.innerHTML = hero(t, m) + `<div class="stack">${m
-    ? nextCard(t, m) + upcoming(m) + stats(m) + lastCard(t, m) + videos(m) + headlines(m) + results(m) + footer(key, m)
+    ? nextCard(t, m) + (live ? boardCard() : '') + upcoming(m) + (live ? '' : boardCard())
+      + stats(m) + lastCard(t, m) + videos(m) + headlines(m) + results(m) + footer(key, m)
     : skeleton(key)}</div>`;
   tick();
+}
+
+// During a game only the live cards change, so swap just those instead of
+// redrawing the page (which would reset scrolled clip rows and the like).
+function renderLive(full) {
+  const key = state.tab;
+  const m = state.models[key];
+  updateTabs();
+  if (!m || app.dataset.shown !== key) return;
+  if (full) return render();
+  for (const [id, html] of [['next-card', nextCard(TEAMS[key], m)], ['board-card', boardCard()]]) {
+    const el = document.getElementById(id);
+    if (el && el.dataset.html !== html) {
+      el.outerHTML = html;
+      document.getElementById(id).dataset.html = html;
+    }
+  }
+  tick();
+}
+
+function updateTabs() {
+  for (const el of document.querySelectorAll('[data-record]')) {
+    const t = TEAMS[el.dataset.record];
+    const b = liveFor(t);
+    if (b) {
+      const us = b.home.id === t.id ? b.home : b.away;
+      const them = us === b.home ? b.away : b.home;
+      el.innerHTML = `<span class="tab-live"></span>${esc(us.score)}–${esc(them.score)}`;
+    } else {
+      el.textContent = state.models[el.dataset.record]?.record || ' ';
+    }
+  }
 }
 
 function tick() {
@@ -511,7 +704,7 @@ document.addEventListener('click', e => {
   if (!act) return;
   if (act.dataset.action === 'refresh') {
     act.classList.add('spin');
-    Promise.all(Object.keys(TEAMS).map(refresh)).finally(() => act.classList.remove('spin'));
+    Promise.all([...Object.keys(TEAMS).map(refresh), refreshBoard()]).finally(() => act.classList.remove('spin'));
   } else if (act.dataset.action === 'toggle') {
     state.expanded[act.dataset.key] = !state.expanded[act.dataset.key];
     render();
@@ -522,14 +715,22 @@ const refreshAll = () => Object.keys(TEAMS).forEach(refresh);
 const isLive = () => Object.values(state.models).some(m => m?.games.some(g => g.state === 'in'));
 const isStale = () => Object.values(state.models).some(m => !m || Date.now() - m.updated > STALE_MS);
 
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && (isLive() || isStale())) refreshAll();
-});
+// If the scoreboard feed is unavailable, fall back to refreshing the team pages while our game is on.
+const needTeams = () => isStale() || (isLive() && boardStale());
+
+function poll() {
+  if (document.hidden) return;
+  if (boardActive() || boardStale()) refreshBoard();
+  if (needTeams()) refreshAll();
+}
+
+document.addEventListener('visibilitychange', poll);
 
 setInterval(() => {
   tick();
-  if (!document.hidden && (isLive() || isStale())) refreshAll();
+  poll();
 }, LIVE_REFRESH_MS);
 
 render();
 refreshAll();
+refreshBoard();
