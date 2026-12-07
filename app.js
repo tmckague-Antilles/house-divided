@@ -724,7 +724,26 @@ function poll() {
   if (needTeams()) refreshAll();
 }
 
-document.addEventListener('visibilitychange', poll);
+// Home-screen apps can resume an old copy for days. index.html tags app.js with
+// a version, so compare it with the published one and reload into a newer one.
+const BUILD = new URL(document.currentScript.src).searchParams.get('v');
+
+async function checkForUpdate() {
+  if (!BUILD || document.hidden) return;
+  try {
+    const res = await fetch(`./?check=${Date.now()}`, { cache: 'no-store' });
+    const latest = (await res.text()).match(/app\.js\?v=([\w.-]+)/)?.[1];
+    // The extra guard stops a reload loop if a cache still serves the old page.
+    if (latest && latest !== BUILD && new URLSearchParams(location.search).get('v') !== latest) {
+      location.replace(`${location.pathname}?v=${latest}${location.hash}`);
+    }
+  } catch { /* offline: try again next time */ }
+}
+
+document.addEventListener('visibilitychange', () => {
+  checkForUpdate();
+  poll();
+});
 
 setInterval(() => {
   tick();
@@ -734,3 +753,4 @@ setInterval(() => {
 render();
 refreshAll();
 refreshBoard();
+checkForUpdate();
